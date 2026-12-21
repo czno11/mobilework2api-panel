@@ -1,0 +1,72 @@
+{
+  "listen": ":7863",
+  "api_key": "test_key",
+  "auth_dir": "./auths",
+  "state_file": "./data/state.json",
+  "dns_servers": [],
+  "server": {
+    "read_timeout": "300s"
+  },
+  "logging": {
+    "request_archive_enabled": true,
+    "request_retention_days": 7,
+    "request_archive_max_mb": 100,
+    "request_client_info": true
+  },
+  "cooldown": {
+    "soft_rate": "600s",
+    "soft_rate_max": "2h",
+    "auth_dead": "30m"
+  },
+  "gateway": {
+    "appid": "",
+    "appkey": "",
+    "capability": "longshortmem",
+    "chat_base": "https://mobilework.10086.cn/llm/v1/chat/completions",
+    "upstream_host": "",
+    "oauth_base": "https://mobilework.10086.cn",
+    "oauth_prefix": "/mw2yunxi/api/rbacmgr/api",
+    "mw_version": "MW-V1.0.1",
+    "moma": true
+  },
+  "models": {
+    "list": [
+      "moma-deepseek-v4-1-flash",
+      "moma-glm-v5-3-flash"
+    ],
+    "hidden": [],
+    "default_model": "moma-deepseek-v4-1-flash",
+    "default_max_tokens": 32768,
+    "aliases": {
+      "moma-deepseek-v4-1-flash": "DeepSeek-V4.1-Flash",
+      "moma-glm-v5-3-flash": "GLM-V5.3-Flash"
+    }
+  },
+  "upstream": {
+    "timeout_seconds": 300,
+    "header_timeout_seconds": 60,
+    "idle_timeout_seconds": 60
+  },
+  "upstash": {
+    "url": "",
+    "token": ""
+  },
+  "pool": {
+    "strategy": "weighted_random",
+    "account_order": [],
+    "max_in_flight": 8,
+    "breaker_threshold": 3,
+    "breaker_cooldown": "30m",
+    "breaker_cooldown_max": "6h",
+    "degrade_threshold": 5,
+    "degrade_cooldown": "10m",
+    "degrade_cooldown_max": "2h",
+    "idle_weight_per_hour": 0.5,
+    "idle_weight_max": 5.0
+  },
+  "session_sticky": {
+    "enabled": true,
+    "ttl": "30m",
+    "gc_interval": "5m"
+  }
+}

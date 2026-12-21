@@ -1,0 +1,867 @@
+package panel
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestAppJSSyntax app.js / mobile.js 必须能通过 JS 解析器语法校验。
+//
+// 为什么需要：两者都是 go:embed 进二进制的静态资源，Go 编译器不检查其内容——
+// 一次对象字面量键名未加引号（Model_chat_GLM5.2 被解析成属性访问 + 数字字面量）
+// 就让整个面板白屏，而所有 Go 测试依然全绿。此测试把语法校验前移到 CI。
+// 无 node 环境时跳过（不阻塞无 Node 的构建机）。
+func TestAppJSSyntax(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available; skipping JS syntax check")
+	}
+	for _, name := range []string{"app.js", "mobile.js"} {
+		path, err := filepath.Abs(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command(node, "--check", path).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s syntax error:\n%s", name, out)
+		}
+	}
+}
+
+// TestIndexHTMLNoInlineScript index.html 不得含内联 <script> 块：
+// 严格 CSP（script-src 'self'）会拦截内联脚本，页面将完全不可用。
+// 外链形式 <script src="..."> 允许。
+func TestIndexHTMLNoInlineScript(t *testing.T) {
+	p := newTestPanel()
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
+	body := rec.Body.String()
+
+	rest := body
+	for {
+		idx := strings.Index(rest, "<script")
+		if idx < 0 {
+			break
+		}
+		rest = rest[idx:]
+		end := strings.Index(rest, ">")
+		if end < 0 {
+			break
+		}
+		tag := rest[:end+1]
+		if !strings.Contains(tag, "src=") {
+			t.Fatalf("index.html contains inline <script> (blocked by CSP): %s", tag)
+		}
+		rest = rest[end:]
+	}
+}
+
+// TestAppJSTopLevelSmoke app.js 顶层求值冒烟（v1.11.3/1.11.4 两连炸后补的运行时闸门）：
+// node + DOM 桩执行 app.js（含按 hash 落到各视图的 go() 顶层调用），抓 TDZ/
+// ReferenceError 类运行时错误——Go 侧 frontend_test 不执行 JS，语法层检查对此全盲。
+// 无 node 的环境跳过（CI/精简机不受影响）；harness 与 app.js 同判（app.js 顶层
+// start() 的 setInterval 会让 node 事件循环不退出，故成功路径显式 exit(0)）。
+func TestAppJSTopLevelSmoke(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; JS smoke skipped")
+	}
+	harness := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const inert = new Proxy(function () {}, {
+  get(t, k) { if (k === Symbol.toPrimitive) return () => ''; return inert; },
+  set() { return true; },
+  apply() { return inert; },
+  construct() { return inert; },
+  has() { return true; },
+});
+const sandbox = new Proxy({
+  location: { hash: process.env.SMOKE_HASH || '#accounts' },
+  history: { replaceState() {} },
+  localStorage: { getItem: () => null, setItem() {} },
+  navigator: { clipboard: { writeText: () => Promise.resolve() } },
+  document: { querySelectorAll: () => [], querySelector: () => inert, getElementById: () => inert, addEventListener() {}, documentElement: inert, head: inert, body: inert, createElement: () => inert, cookie: '' },
+  fetch: () => new Promise(() => {}),
+  addEventListener() {}, removeEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  // mobile.js 顶层直接 new MutationObserver(...)（移动端表格字段名补标签）：
+  // 该文件不在本沙箱内执行，但保留此桩，将来把 mobile.js 纳入冒烟时可直接复用。
+  MutationObserver: class { constructor() {} observe() {} disconnect() {} takeRecords() { return []; } },
+  setInterval, clearInterval, setTimeout, clearTimeout,
+  console, JSON, Math, Date, Number, String, Boolean, Object, Array, Promise, Map, Set, RegExp, Error, TypeError, isNaN, parseInt, parseFloat, encodeURIComponent, decodeURIComponent, URL, Symbol, Proxy, Reflect,
+}, { get(t, k) { return t[k]; }, has() { return true; } });
+sandbox.window = sandbox; sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+try {
+  vm.runInContext(src, sandbox, { filename: 'app.js' });
+  console.log('SMOKE OK');
+  process.exit(0);
+} catch (e) {
+  console.log('SMOKE FAIL:', (e && e.stack ? e.stack : e).toString().split('\n').slice(0, 5).join('\n'));
+  process.exit(1);
+}
+`
+	hf, err := os.CreateTemp(t.TempDir(), "smoke-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hf.WriteString(harness); err != nil {
+		t.Fatal(err)
+	}
+	hf.Close()
+	for _, hash := range []string{"#accounts", "#batch", "#status", "#usage", "#models", "#config", "#logs"} {
+		cmd := exec.Command(node, hf.Name(), "app.js")
+		cmd.Dir = "." // 测试工作目录 = internal/panel
+		cmd.Env = append(os.Environ(), "SMOKE_HASH="+hash)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("app.js 顶层求值 %s 崩溃: %v\n%s", hash, err, out)
+		}
+		if !bytes.Contains(out, []byte("SMOKE OK")) {
+			t.Fatalf("app.js smoke %s 未通过:\n%s", hash, out)
+		}
+	}
+}
+
+// 模型限流时间必须同时支持上游 reset_at、网关 until 和无重置时间三种形态。
+func TestAppJSRateLimitMeta(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; rate limit formatting test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('function dur(');
+const end = src.indexOf('function rateLimitRowsHtml');
+if (start < 0 || end < 0) throw new Error('rate limit helpers not found');
+const ctx = { Date, Number, String, Math };
+vm.createContext(ctx);
+vm.runInContext(src.slice(start, end) + '\nthis.rateLimitMeta=rateLimitMeta;', ctx);
+const now = new Date(2026, 8, 28, 14, 0, 0).getTime();
+const reset = new Date(2026, 8, 28, 16, 0, 0).getTime();
+const until = new Date(2026, 8, 28, 15, 0, 0).getTime();
+const rate = ctx.rateLimitMeta({ model: 'glm-5.3', kind: 'rate_limit', reset_at: new Date(reset).toISOString(), until: new Date(until).toISOString() }, now);
+const unavailable = ctx.rateLimitMeta({ model: 'missing', kind: 'model_unavailable', until: new Date(until).toISOString() }, now);
+const unknown = ctx.rateLimitMeta({ model: 'glm-5.3', kind: 'rate_limit' }, now);
+process.stdout.write(JSON.stringify({
+  rate: rate.detail,
+  unavailable: unavailable.detail,
+  unknown: unknown.detail,
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "rate-limit-format-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("rate-limit formatting node test failed: %v\n%s", err, out)
+	}
+	// issue #171 问题二：until < resetAt 时主文字双时刻明示、倒计时跟随 until。
+	const want = `{"rate":"网关 2026-09-28 15:00 起重试（剩余 1时00分） · 上游称 2026-09-28 16:00 恢复","unavailable":"预计 1时00分 后重试","unknown":"预计解封时间未知"}`
+	if strings.TrimSpace(string(out)) != want {
+		t.Fatalf("rate-limit formatting=%s want %s", out, want)
+	}
+}
+
+// 请求记录行必须紧凑、可读，并带上调用来源（IP / UA）；来源缺失时以 — 兜底。
+func TestAppJSRequestLogFormatting(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; request log formatting test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const escStart = src.indexOf('function esc(');
+const escEnd = src.indexOf('function ago(');
+const fmtStart = src.indexOf('function fmtTok(');
+const fmtEnd = src.indexOf('function usStat(');
+const reqStart = src.indexOf('function requestLogText');
+const reqEnd = src.indexOf('function fmtBytes');
+if ([escStart, escEnd, fmtStart, fmtEnd, reqStart, reqEnd].some(v => v < 0)) throw new Error('request log helpers not found');
+const ctx = { Date, Number, String, Math, RegExp, isNaN };
+vm.createContext(ctx);
+vm.runInContext(
+  src.slice(escStart, escEnd) + src.slice(fmtStart, fmtEnd) + src.slice(reqStart, reqEnd) +
+  '\nthis.requestLogText=requestLogText;',
+  ctx
+);
+const time = new Date(2026, 8, 28, 14, 5, 6).toISOString();
+const good = { time, status: 200, outcome: 'success', model: 'glm-5.3', account: '账号(uid8)', duration_ms: 1250, total_tokens: 2300, request_id: 'req-1', client_ip: '203.0.113.7', user_agent: 'python-requests/2.31.0' };
+const noSource = { ...good, request_id: 'req-3', client_ip: '', user_agent: '' };
+const cached = { ...good, request_id: 'req-2', cache_hit_tokens: 2257, cache_miss_tokens: 43 };
+process.stdout.write(JSON.stringify({
+  good: ctx.requestLogText(good),
+  noSource: ctx.requestLogText(noSource),
+  cached: ctx.requestLogText(cached),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "request-log-format-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("request log formatting node test failed: %v\n%s", err, out)
+	}
+	text := "14:05:06 | 200 成功 | glm-5.3 | 账号(uid8) | 203.0.113.7 | python-requests/2.31.0 | 1.25s | 2.3k tok | req-1"
+	noSource := "14:05:06 | 200 成功 | glm-5.3 | 账号(uid8) | — | — | 1.25s | 2.3k tok | req-3"
+	cached := "14:05:06 | 200 成功 | glm-5.3 | 账号(uid8) | 203.0.113.7 | python-requests/2.31.0 | 1.25s | 2.3k tok | 命中 98.1% | req-2"
+	want := `{"good":` + strconv.Quote(text) + `,"noSource":` + strconv.Quote(noSource) + `,"cached":` + strconv.Quote(cached) + `}`
+	if strings.TrimSpace(string(out)) != want {
+		t.Fatalf("request log formatting=%s want %s", out, want)
+	}
+}
+
+// 请求记录筛选：IP / UA / 模型 / 账号 / 请求 ID 的包含匹配（空格分词 AND）+ 结果精确匹配。
+func TestAppJSRequestMatch(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; request filter test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('function reqMatch');
+const end = src.indexOf('function reqOutcomeTag');
+if (start < 0 || end < 0) throw new Error('reqMatch not found');
+const ctx = {};
+vm.createContext(ctx);
+vm.runInContext(src.slice(start, end) + '\nthis.reqMatch=reqMatch;', ctx);
+const base = { outcome: 'success', client_ip: '203.0.113.7', user_agent: 'python-requests/2.31.0', model: 'cn:glm-5.3', account: '示例(uid8)', request_id: 'req-1' };
+const other = { outcome: 'http_error', client_ip: '198.51.100.4', user_agent: 'Mozilla/5.0 Chrome/120', model: 'global:hy3', account: '甲(uid9)', request_id: 'req-2' };
+const rows = [base, other];
+const pick = f => rows.filter(e => ctx.reqMatch(e, f)).map(e => e.request_id);
+process.stdout.write(JSON.stringify({
+  all: pick({ q: '', outcome: '' }),
+  byIP: pick({ q: '203.0.113', outcome: '' }),
+  byUA: pick({ q: 'chrome/120', outcome: '' }),
+  byModel: pick({ q: 'glm', outcome: '' }),
+  multiKw: pick({ q: 'glm success', outcome: '' }),
+  multiMiss: pick({ q: 'glm chrome', outcome: '' }),
+  byOutcome: pick({ q: '', outcome: 'http_error' }),
+  combined: pick({ q: '198.51', outcome: 'http_error' }),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "request-filter-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("request filter node test failed: %v\n%s", err, out)
+	}
+	// q 对 outcome 不参与匹配（outcome 有独立下拉），multiKw 里的 success 命中不了任何字段。
+	const want = `{"all":["req-1","req-2"],"byIP":["req-1"],"byUA":["req-2"],"byModel":["req-1"],"multiKw":[],"multiMiss":[],"byOutcome":["req-2"],"combined":["req-2"]}`
+	if strings.TrimSpace(string(out)) != want {
+		t.Fatalf("request filter=%s want %s", out, want)
+	}
+}
+
+func TestAppJSModelFilter(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; model filter test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('function mdSearchText');
+const end = src.indexOf('function renderModels');
+if (start < 0 || end < 0) throw new Error('model helpers not found');
+const ctx = { esc: s => String(s), String, Array, Object };
+vm.createContext(ctx);
+vm.runInContext(src.slice(start, end) + '\nthis.mdMatch=mdMatch; this.mdSortList=mdSortList; this.mdRowHtml=mdRowHtml;', ctx);
+const models = [
+  { id: 'moma-deepseek-v4-1-flash', name: 'moma-deepseek-v4-1-flash', upstream_model: 'DeepSeek-V4.1-Flash', is_default: true },
+  { id: 'moma-glm-v5-3-flash', name: 'moma-glm-v5-3-flash', upstream_model: 'GLM-V5.3-Flash', is_default: false },
+];
+const ids = list => list.map(m => m.id);
+const filter = f => ids(ctx.mdSortList(models.filter(m => ctx.mdMatch(m, f)), f));
+process.stdout.write(JSON.stringify({
+  q: filter({ q: 'deepseek' }),
+  qUp: filter({ q: 'GLM-V5' }),
+  qMiss: filter({ q: 'nosuch' }),
+  sortName: filter({ sort: 'name' }),
+  row: ctx.mdRowHtml(models[0]),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "model-filter-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("model filter node test failed: %v\n%s", err, out)
+	}
+	var got struct {
+		Q        []string `json:"q"`
+		QUp      []string `json:"qUp"`
+		QMiss    []string `json:"qMiss"`
+		SortName []string `json:"sortName"`
+		Row      string   `json:"row"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("parse output: %v (%s)", err, out)
+	}
+	if len(got.Q) != 1 || got.Q[0] != "moma-deepseek-v4-1-flash" {
+		t.Fatalf("q=%v", got.Q)
+	}
+	if len(got.QUp) != 1 || got.QUp[0] != "moma-glm-v5-3-flash" {
+		t.Fatalf("qUp=%v", got.QUp)
+	}
+	if len(got.QMiss) != 0 {
+		t.Fatalf("qMiss=%v", got.QMiss)
+	}
+	if len(got.SortName) != 2 || got.SortName[0] != "moma-deepseek-v4-1-flash" {
+		t.Fatalf("sortName=%v", got.SortName)
+	}
+	if !strings.Contains(got.Row, "DeepSeek-V4.1-Flash") || !strings.Contains(got.Row, "默认") {
+		t.Fatalf("row=%s", got.Row)
+	}
+}
+
+// 用量时序图的柱体类名不得叫 bar：SVG2 里 height 是 rect 的 CSS 几何属性——
+// 同名普通类会把每根柱子压成 3px 高，图看起来"没数据"。
+// 这个坑只能在浏览器里看出来，所以在这里钉住类名。
+func TestAppJSUsageChartBarClass(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; usage chart test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('function parsePointTime');
+const end = src.indexOf('function fmtTokTip');
+const escStart = src.indexOf('function esc(');
+const escEnd = src.indexOf('function ago(');
+const fmtStart = src.indexOf('function fmtTok(');
+const fmtEnd = src.indexOf('function usStat(');
+if ([start, end, escStart, escEnd, fmtStart, fmtEnd].some(v => v < 0)) throw new Error('usage chart helpers not found');
+const host = { innerHTML: '', textContent: '' };
+const ctx = {
+  Date, Number, String, Math, RegExp, isNaN, Set, Array, Object, Infinity,
+  document: { getElementById: () => host },
+  $: () => host,
+};
+vm.createContext(ctx);
+vm.runInContext(src.slice(escStart, escEnd) + src.slice(fmtStart, fmtEnd) + src.slice(start, end) +
+  '\nthis.renderUsageChart=renderUsageChart;', ctx);
+const series = [
+  { t: '2026-09-30T09', scope: 'hour', prompt_tokens: 35, completion_tokens: 16, total_tokens: 51, requests: 1 },
+  { t: '2026-09-30T11', scope: 'hour', prompt_tokens: 978324, completion_tokens: 20621, total_tokens: 998945, requests: 39 },
+  { t: '2026-09-30T13', scope: 'hour', prompt_tokens: 27400952, completion_tokens: 104913, total_tokens: 27505865, requests: 200 },
+];
+ctx.renderUsageChart(series);
+const svg = host.innerHTML;
+process.stdout.write(JSON.stringify({
+  hasUsbar: svg.includes('class="usbar"'),
+  hasBareBar: /class="bar"/.test(svg),
+  hasGradient: svg.includes('usGradP') && svg.includes('usGradC'),
+  barCount: (svg.match(/class="usbar"/g) || []).length,
+  hasPeak: svg.includes('峰值'),
+  hasAvg: svg.includes('均值'),
+  emptyState: (function () { ctx.renderUsageChart([]); return host.innerHTML.includes('us-empty'); })(),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "usage-chart-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("usage chart node test failed: %v\n%s", err, out)
+	}
+	const want = `{"hasUsbar":true,"hasBareBar":false,"hasGradient":true,"barCount":6,"hasPeak":true,"hasAvg":true,"emptyState":true}`
+	if strings.TrimSpace(string(out)) != want {
+		t.Fatalf("usage chart=%s\nwant %s", out, want)
+	}
+}
+
+// 时间范围控件：预设 → 查询参数的映射。要点：
+//   - 「今天」必须发浏览器本地时区的 00:00（服务端时区未必一致），且不带 to；
+//   - 滚动预设 rolling=true 发 hours（服务端整点对齐），rolling=false 折算成 from；
+//   - 「全部历史」两者都不发；「自定义」发用户挑的 from/to。
+func TestAppJSTimeRangeQuery(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; time range test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('const TRANGE_PRESETS');
+const end = src.indexOf('function rateLimitMeta');
+if (start < 0 || end < 0 || end < start) throw new Error('trange helpers not found');
+const host = { innerHTML: '' };
+const ctx = {
+  Date, Number, String, Math, Map, Array, Object, isNaN, URLSearchParams,
+  document: { getElementById: () => host },
+  $: () => host,
+  esc: s => String(s == null ? '' : s),
+};
+vm.createContext(ctx);
+vm.runInContext(src.slice(start, end) +
+  '\nthis.trangeState=trangeState; this.trangeQuery=trangeQuery; this.trangeLabel=trangeLabel; this.trangeMidnight=trangeMidnight;', ctx);
+const q = (preset, rolling) => {
+  ctx.trangeState('t').preset = preset;
+  return ctx.trangeQuery('t', rolling).toString();
+};
+const secOf = d => String(Math.floor(d.getTime() / 1000));
+const approx = (qs, wantSec) => {
+  const m = /(?:^|&)from=(\d+)/.exec(qs);
+  return m && Math.abs(Number(m[1]) - wantSec) < 120;
+};
+const now = Date.now();
+const todayQ = q('today', true);
+process.stdout.write(JSON.stringify({
+  todayIsMidnight: todayQ === 'from=' + secOf(ctx.trangeMidnight()),
+  todayNoTo: !/to=/.test(todayQ),
+  rolling24: q('24', true),
+  rolling72: q('72', true),
+  rolling0: q('0', true),
+  log0: q('0', false),
+  log24From: approx(q('24', false), Math.floor((now - 24 * 3600e3) / 1000)),
+  log24HasHours: /hours=/.test(q('24', false)),
+  log7dFrom: approx(q('168', false), Math.floor((now - 168 * 3600e3) / 1000)),
+  custom: (function () {
+    const st = ctx.trangeState('t');
+    st.preset = 'custom';
+    st.from = new Date(2026, 8, 30, 9, 0, 0);
+    st.to = new Date(2026, 8, 30, 18, 30, 0);
+    return ctx.trangeQuery('t', true).toString();
+  })(),
+  labelCustom: ctx.trangeLabel('t'),
+  labelToday: (function () { ctx.trangeState('t').preset = 'today'; return ctx.trangeLabel('t'); })(),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "trange-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("time range node test failed: %v\n%s", err, out)
+	}
+	local := func(h, m int) string {
+		return strconv.FormatInt(time.Date(2026, 9, 30, h, m, 0, 0, time.Local).Unix(), 10)
+	}
+	want := `{"todayIsMidnight":true,"todayNoTo":true,` +
+		// rolling0 必须是 "hours=0"（显式全部历史）。此前期望值是空串——那恰好把
+		// issue #121 的错误行为固化成了断言：空 query 会被后端的 72 小时缺省接管，
+		// 于是「全部历史」显示成「近 3 天」。
+		// log0 仍为空：请求记录端点没有缺省窗口，不传 from/to 就是全部历史。
+		`"rolling24":"hours=24","rolling72":"hours=72","rolling0":"hours=0","log0":"",` +
+		`"log24From":true,"log24HasHours":false,"log7dFrom":true,` +
+		`"custom":"from=` + local(9, 0) + `&to=` + local(18, 30) + `",` +
+		`"labelCustom":"9-30 09:00 → 9-30 18:30","labelToday":"今天"}`
+	if strings.TrimSpace(string(out)) != want {
+		t.Fatalf("time range=%s\nwant %s", out, want)
+	}
+}
+
+// 配置表单与 CFG_MAP 必须一一对应，且面板声称"可在线改"的热生效键必须真的
+// 出现在表单里。
+//
+// 为什么需要：`logging.request_client_info` 曾经在表单里存在过，后来在某次改动中
+// 被连带删掉，而 Go 侧的配置键、livecfg 热生效通路、README 的描述都还在——面板
+// 少了一个开关而 Go 测试全绿，只有人肉点开配置页才会发现。这里把"表单字段 ↔
+// CFG_MAP"与"关键热改键必须在表单里"两条都钉住。
+func TestConfigFormMatchesCFGMap(t *testing.T) {
+	src, err := os.ReadFile("app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(src)
+	htmlBytes, err := os.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(htmlBytes)
+
+	// CFG_MAP 块（下面两条检查共用）。
+	mapBlock := js[strings.Index(js, "const CFG_MAP = {"):]
+	mapBlock = mapBlock[:strings.Index(mapBlock, "\n};")]
+	// 不能按行首匹配：CFG_MAP 里多个键写在同一行（`a: [...], b: [...]`），只有行首
+	// 那个带换行缩进。按「前面是行首或分隔符」判定才不漏。
+	inMap := func(name string) bool {
+		return regexp.MustCompile(`(?:^|[\s,{])` + regexp.QuoteMeta(name) + `:\s*\[`).MatchString(mapBlock)
+	}
+
+	// 1) 表单里的每个 name 都要有 CFG_MAP 条目（否则收集/回填都拿不到它）。
+	form := html[strings.Index(html, `<form id="cfgForm">`):]
+	form = form[:strings.Index(form, "</form>")]
+	names := map[string]bool{}
+	for _, m := range regexp.MustCompile(`name="([a-z_0-9]+)"`).FindAllStringSubmatch(form, -1) {
+		names[m[1]] = true
+	}
+	if len(names) == 0 {
+		t.Fatal("未从配置表单解析出任何 name 字段")
+	}
+	for n := range names {
+		if !inMap(n) {
+			t.Errorf("表单字段 %q 在 CFG_MAP 里没有条目（保存时会被静默丢弃）", n)
+		}
+	}
+
+	// 2) CFG_MAP 里的每个键都要在表单里有控件（否则回填/保存是空转）。
+	for _, m := range regexp.MustCompile(`(?:^|[\s,{])([a-z_0-9]+):\s*\[`).FindAllStringSubmatch(mapBlock, -1) {
+		if !names[m[1]] {
+			t.Errorf("CFG_MAP 键 %q 在配置表单里没有对应控件", m[1])
+		}
+	}
+
+	// 3) 明确断言这一个键：后端有配置项、README 说面板可改，UI 不能少。
+	if !strings.Contains(js, "request_client_info: ['logging', 'request_client_info']") {
+		t.Error("CFG_MAP 缺 request_client_info 条目")
+	}
+	if !names["request_client_info"] {
+		t.Error("配置表单缺「记录调用来源」开关（logging.request_client_info）")
+	}
+}
+
+// TestAppJSCollectConfigClearable 钉住 collectConfig 的空串语义。
+//
+// 覆盖型字段（user_agent / prompt_file）空串必须照发：漏发会让面板显示"已保存"
+// 而 config.json 里的值没变（issue #102 附带发现 2）。
+//
+// 同时钉住反面：其余文本字段空串仍然不下发。这条同样重要——若哪天为了修上面那个
+// 问题改成"所有空串都发"，表单里任何一个没填的框都会变成"请清空"，静默抹掉配置。
+func TestAppJSCollectConfigClearable(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; collectConfig test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('const CFG_MAP');
+const end = src.indexOf('/* Go 时长字段即时校验');
+if (start < 0 || end < 0 || end < start) throw new Error('collectConfig region not found');
+const mk = v => ({ type: 'text', value: v });
+const cfgForm = { elements: {
+  listen: mk(''),
+  api_key: mk('secret'),
+  gateway_chat_base: mk(''),
+  gateway_appid: mk(''),
+  models_hidden: mk(''),
+}};
+const ctx = {
+  Date, Number, String, Math, Map, Array, Object, isNaN, URLSearchParams, Set,
+  document: { getElementById: id => (id === 'cfgForm' ? cfgForm : null) },
+  $: id => (id === 'cfgForm' ? cfgForm : null),
+};
+vm.createContext(ctx);
+vm.runInContext(src.slice(start, end) + '\nthis.collectConfig = collectConfig;', ctx);
+const out = ctx.collectConfig();
+const has = (o, k) => Object.prototype.hasOwnProperty.call(o || {}, k);
+process.stdout.write(JSON.stringify([
+  has(out.gateway, 'chat_base'), (out.gateway || {}).chat_base,
+  has(out.gateway, 'appid'),
+  has(out, 'listen'),
+  out.api_key,
+  JSON.stringify((out.models || {}).hidden)
+]));`
+	f, err := os.CreateTemp(t.TempDir(), "cfgc-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("collectConfig node test failed: %v\n%s", err, out)
+	}
+	const want = `[true,"",false,false,"secret","[]"]`
+	if strings.TrimSpace(string(out)) != want {
+		t.Fatalf("collectConfig=%s want %s", strings.TrimSpace(string(out)), want)
+	}
+}
+
+// TestAppJSChartTooltipInsideBar 图表 tooltip 必须挂在每根柱子内部（issue #128）。
+//
+// <title> 在 SVG 里描述的是**父元素**。此前它被平铺在 <svg> 根下（<rect> 是自闭合的，
+// 无法包含子节点），于是整张图共用一个 tooltip —— 浏览器取第一个 —— 悬停任何柱子都
+// 显示同一份数据。这类问题不报错、不影响渲染，只靠肉眼看很容易漏。
+//
+// 断言结构：<g> 数量 == 数据点数，且每个 <g> 紧跟一个 <title>；同时确认没有
+// 游离在 <g> 之外的 <title>。
+func TestAppJSChartTooltipInsideBar(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; chart tooltip test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('function parsePointTime');
+const chartStart = src.indexOf('function renderUsageChart');
+if (start < 0 || chartStart < 0) throw new Error('chart functions not found');
+let end = src.indexOf('\nfunction ', chartStart + 10);
+if (end < 0) end = src.length;
+const sinks = {};
+const mk = id => (sinks[id] = { innerHTML: '', textContent: '' });
+const ctx = {
+  esc: s => String(s == null ? '' : s),
+  fmtTok: v => String(v == null ? 0 : v),
+  $: id => (sinks[id] || mk(id)),
+  Date, Math, Number, String, Map, Array, Object, isNaN, Infinity, isFinite, Set,
+};
+vm.createContext(ctx);
+vm.runInContext(src.slice(start, end) + '\nthis.renderUsageChart = renderUsageChart;', ctx);
+const series = [];
+for (let h = 0; h < 5; h++) {
+  const d = new Date(); d.setHours(d.getHours() - (4 - h), 0, 0, 0);
+  const iso = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' +
+              String(d.getDate()).padStart(2, '0') + 'T' + String(d.getHours()).padStart(2, '0');
+  series.push({ t: iso, scope: 'hour', prompt_tokens: (h + 1) * 100,
+                completion_tokens: (h + 1) * 10, total_tokens: (h + 1) * 110, requests: h + 1 });
+}
+ctx.renderUsageChart(series);
+const svg = sinks['usChart'] ? sinks['usChart'].innerHTML : '';
+const groups = svg.match(/<g><title>/g) || [];
+const titles = svg.match(/<title>[^<]*<\/title>/g) || [];
+// 游离的 <title>：前面不是 <g>（即仍平铺在根下）
+const loose = (svg.match(/(?:<rect[^>]*\/>|<\/g>)<title>/g) || []).length;
+process.stdout.write(JSON.stringify({
+  points: series.length, groups: groups.length, titles: titles.length, loose: loose,
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "charttip-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("chart tooltip node test failed: %v\n%s", err, out)
+	}
+	const want = `{"points":5,"groups":5,"titles":5,"loose":0}`
+	if strings.TrimSpace(string(out)) != want {
+		t.Fatalf("chart tooltip structure=%s\nwant %s（groups 应等于数据点数，loose 应为 0）",
+			strings.TrimSpace(string(out)), want)
+	}
+}
+
+// 账号备注：键取 uid 前 8 位（与 renderUsageDim 账号维度同源，两个表格因此能直接
+// join）；有备注时备注当主标识、原昵称作浅色虚体跟随；备注来自本机输入，必须转义后
+// 才能拼进 innerHTML。
+func TestAppJSRemarkName(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; remark name test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const escStart = src.indexOf('function esc(');
+const escEnd = src.indexOf('function ago(');
+const start = src.indexOf('function remarkKey(');
+const end = src.indexOf('function storeRemarks(');
+if (escStart < 0 || escEnd < 0) throw new Error('esc helpers not found');
+if (start < 0 || end < 0) throw new Error('remark helpers not found');
+const ctx = { String, RegExp, Number };
+vm.createContext(ctx);
+vm.runInContext(
+  src.slice(escStart, escEnd) + src.slice(start, end) +
+  '\nconst REM = {abcdef12: "JTOL", deadbeef: "<b>x</b>"};' +
+  '\nfunction remarksAll() { return REM; }' +
+  '\nthis.remarkKey=remarkKey; this.remarkName=remarkName;',
+  ctx
+);
+process.stdout.write(JSON.stringify({
+  key: ctx.remarkKey('ABCDEF1234567890'),
+  short: ctx.remarkKey('abc'),
+  empty: ctx.remarkKey(null),
+  remarked: ctx.remarkName('abcdef12', '张三'),
+  plain: ctx.remarkName('zzzzzzzz', '张三'),
+  escaped: ctx.remarkName('deadbeef', 'n'),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "remark-name-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("remark name node test failed: %v\n%s", err, out)
+	}
+	const want = `{"key":"ABCDEF12","short":"abc","empty":"","remarked":"JTOL<span class=\"rm-ghost\">张三</span>","plain":"张三","escaped":"&lt;b&gt;x&lt;/b&gt;<span class=\"rm-ghost\">n</span>"}`
+	if strings.TrimSpace(string(out)) != want {
+		t.Fatalf("remark name=%s\nwant %s", strings.TrimSpace(string(out)), want)
+	}
+}
+
+// 备注的接线齐备性：少一个 id 或漏一个 localStorage 键，表现为「按钮点了没反应」，
+// 而 Go 编译、JS 语法检查、顶层冒烟都发现不了（脚本能正常跑，只是挂不上）。
+func TestPanelRemarkWiring(t *testing.T) {
+	html, err := os.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`id="btnRemarks"`, `id="remarkVeil"`, `id="remarkBody"`, `id="btnRemarkSave"`, `id="btnRemarkClear"`} {
+		if !bytes.Contains(html, []byte(want)) {
+			t.Fatalf("index.html 缺少 %s", want)
+		}
+	}
+	js, err := os.ReadFile("app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"LS_REMARKS = 'mw2api.remarks.v1'",
+		"function remarkKey(",
+		"function remarkName(",
+	} {
+		if !bytes.Contains(js, []byte(want)) {
+			t.Fatalf("app.js 缺少 %s", want)
+		}
+	}
+}
+
+// 用实际表单函数验证地区策略回填、独立提交以及清空账号顺序。
+func TestStrategyFormRoundTrip(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	script := `const fs=require('fs'), vm=require('vm'), assert=require('assert');
+ const src=fs.readFileSync(process.argv[2],'utf8');
+ const html=fs.readFileSync('index.html','utf8');
+ const elements={};
+ for(const name of ['strategy','account_order','models_list']) {
+   assert(html.includes('name="'+name+'"'), 'missing form field '+name);
+   elements[name]={type:name==='strategy'?'select-one':'text',value:''};
+ }
+ const cfg={pool:{strategy:'round_robin',account_order:['c','a']},models:{list:['m1','m2']}};
+ const nodes={cfgForm:{elements},cfgPath:{},cfgNote:{}};
+ const ctx={cfgLoaded:null,api:async()=>({config:cfg}),$:id=>nodes[id],markDurationFields(){},toast(message){throw Error(message)}};
+ vm.createContext(ctx);
+ vm.runInContext(src.slice(src.indexOf('const CFG_MAP ='),src.indexOf('/* Go 时长字段即时校验')),ctx);
+ (async()=>{
+   await ctx.loadConfig();
+   assert.equal(elements.strategy.value,'round_robin');
+   assert.equal(elements.account_order.value,'c, a');
+   assert.equal(elements.models_list.value,'m1, m2');
+   elements.strategy.value='weighted_random';
+   elements.account_order.value='';
+   const result=ctx.collectConfig();
+   assert.equal(result.pool.strategy,'weighted_random');
+   assert.equal(JSON.stringify(result.pool.account_order),'[]');
+   assert.equal(JSON.stringify(result.models.list),'["m1","m2"]');
+   delete cfg.pool.strategy; await ctx.loadConfig();
+   assert.equal(elements.strategy.value,'weighted_random');
+ })().catch(e=>{console.error(e);process.exitCode=1});`
+	fp := filepath.Join(t.TempDir(), "strategy-form.cjs")
+	if err = os.WriteFile(fp, []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(node, fp, "app.js").CombinedOutput(); err != nil {
+		t.Fatalf("form round trip: %v\n%s", err, out)
+	}
+}
+
+// TestMobileJSChartTooltipInsideBar 手机端自绘图表的 tooltip 同样要挂在柱子内部（issue #128）。
+//
+// mobile.js 在窄屏另画一张图（440×230），不走 app.js 的 renderUsageChart：上游修好
+// 桌面实现不会覆盖它。断言与 TestAppJSChartTooltipInsideBar 同构，只取文件里
+// 「接管 renderUsageChart」之后的部分，DOM/全局用桩喂进去。
+func TestMobileJSChartTooltipInsideBar(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; mobile chart tooltip test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('const deskUsageChart');
+if (start < 0) throw new Error('mobile chart override not found');
+const sinks = {};
+const mk = id => (sinks[id] = { innerHTML: '', textContent: '' });
+const ctx = {
+  MOBILE_MQ: { matches: true },
+  renderUsageChart: () => {},
+  esc: s => String(s == null ? '' : s),
+  fmtTok: v => String(v == null ? 0 : v),
+  fmtTokTimeLabel: p => { const d = new Date(p.t.length === 13 ? p.t + ':00:00' : p.t + 'T00:00:00');
+                          return p.scope === 'day' ? (d.getMonth() + 1) + '-' + String(d.getDate()).padStart(2, '0')
+                                                   : String(d.getHours()).padStart(2, '0') + ':00'; },
+  parsePointTime: p => { const d = new Date(p.t.length === 13 ? p.t + ':00:00' : p.t + 'T00:00:00');
+                         return isNaN(d.getTime()) ? null : d.getTime(); },
+  $: id => (sinks[id] || mk(id)),
+  Date, Math, Number, String, Map, Array, Object, isNaN, Infinity, isFinite, Set,
+};
+vm.createContext(ctx);
+vm.runInContext(src.slice(start) + '\nthis.renderUsageChart = renderUsageChart;', ctx);
+const series = [];
+for (let h = 0; h < 5; h++) {
+  const d = new Date(); d.setHours(d.getHours() - (4 - h), 0, 0, 0);
+  const iso = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' +
+              String(d.getDate()).padStart(2, '0') + 'T' + String(d.getHours()).padStart(2, '0');
+  series.push({ t: iso, scope: 'hour', prompt_tokens: (h + 1) * 100,
+                completion_tokens: (h + 1) * 10, total_tokens: (h + 1) * 110, requests: h + 1 });
+}
+ctx.renderUsageChart(series);
+const svg = sinks['usChart'] ? sinks['usChart'].innerHTML : '';
+const groups = svg.match(/<g><title>/g) || [];
+const titles = svg.match(/<title>[^<]*<\/title>/g) || [];
+const loose = (svg.match(/(?:<rect[^>]*\/>|<\/g>)<title>/g) || []).length;
+process.stdout.write(JSON.stringify({
+  points: series.length, groups: groups.length, titles: titles.length, loose: loose,
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "mobilecharttip-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "mobile.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("mobile chart tooltip node test failed: %v\n%s", err, out)
+	}
+	const want = `{"points":5,"groups":5,"titles":5,"loose":0}`
+	if strings.TrimSpace(string(out)) != want {
+		t.Fatalf("mobile chart tooltip structure=%s\nwant %s（groups 应等于数据点数，loose 应为 0）",
+			strings.TrimSpace(string(out)), want)
+	}
+}
